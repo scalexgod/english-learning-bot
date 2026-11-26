@@ -18,7 +18,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import Message
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
@@ -34,7 +34,7 @@ from words import WORDS
 
 log = logging.getLogger("bot")
 router = Router()
-scheduler = AsyncIOScheduler(timezone=TIMEZONE or None)
+scheduler = AsyncIOScheduler()
 
 # Активные сессии: user_id -> {"id", "quiz", "q_idx", "quiz_points", "stage", "words", "lesson_id"}
 ACTIVE: dict[int, dict] = {}
@@ -57,9 +57,7 @@ HELP_TEXT = (
     "/skip — пропустить текущее занятие\n"
     "/chat — включить/выключить ИИ-собеседника (чат на английском)\n"
     "/stats — твоя статистика\n"
-    "/focus — темы, которым стоит уделить внимание\n"
     "/top — рейтинг учеников\n"
-    "/privacy — какие данные хранит бот\n"
     "/forget — удалить все мои данные\n"
     "/help — правила"
 )
@@ -96,11 +94,8 @@ def build_session(user_id: int) -> dict:
             "correct": correct, "answered": False,
         })
 
-    # First repeat words which are due according to personal spaced repetition.
-    old = db.due_review_words(user_id, 5)
-    if not old:
-        # Compatibility for learners who used an older bot version without a schedule.
-        old = db.random_seen_words(user_id, 5)
+    # вопрос на слова: сначала старые слова на повторение, если есть
+    old = db.random_seen_words(user_id, 5)
     old = [w for w in old if w["word"] not in {x[0] for x in new_words}]
     if old:
         w = random.choice(old)
@@ -160,19 +155,11 @@ async def send_quiz_question(bot: Bot, user_id: int) -> None:
     sess = ACTIVE[user_id]
     q = sess["quiz"][sess["q_idx"]]
     options = "\n".join(f"{chr(65 + i)}) {html.escape(o)}" for i, o in enumerate(q["options"]))
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text=f"{chr(65 + i)}. {option}",
-            callback_data=f"quiz:{sess['id']}:{sess['q_idx']}:{i}",
-        )]
-        for i, option in enumerate(q["options"])
-    ])
     await bot.send_message(
         user_id,
         f"🎯 <b>Вопрос {sess['q_idx'] + 1}/{len(sess['quiz'])}</b>"
         f"{' (на повторение)' if q['type'] == 'vocab' and q.get('word') else ''}\n"
         f"{html.escape(q['question'])}\n\n{options}",
-        reply_markup=keyboard,
     )
 
 
@@ -187,12 +174,9 @@ def parse_answer(text: str) -> int | None:
 
 # ---------- обработка ответов ----------
 
-async def handle_quiz_answer(
-    m: Message, sess: dict, answer_index: int | None = None, user_id: int | None = None,
-) -> None:
+async def handle_quiz_answer(m: Message, sess: dict) -> None:
     q = sess["quiz"][sess["q_idx"]]
-    uid = user_id if user_id is not None else m.from_user.id
-    idx = parse_answer(m.text) if answer_index is None else answer_index
+    idx = parse_answer(m.text)
 
     if idx is None:
         await m.answer("Не поняла 🙈 Напиши букву ответа: A, B, C или D")
@@ -204,8 +188,7 @@ async def handle_quiz_answer(
         q["answered"] = True
         await m.answer(f"✅ Верно! +{QUIZ_QUESTION_POINTS} балл(ов)")
         if q["type"] == "vocab" and q.get("word"):
-            db.set_vocab_quiz_ok(uid, q["word"], True)
-            db.record_vocab_result(uid, q["word"], True)
+            db.set_vocab_quiz_ok(m.from_user.id, q["word"], True)
     else:
         q["answered"] = True
         correct_letter = chr(65 + q["correct"])
@@ -214,14 +197,11 @@ async def handle_quiz_answer(
             f"{html.escape(q['options'][q['correct']])}</b>"
         )
         if q["type"] == "vocab" and q.get("word"):
-            db.set_vocab_quiz_ok(uid, q["word"], False)
-            db.record_vocab_result(uid, q["word"], False)
-        elif q["type"] == "lesson":
-            db.record_mistake(uid, sess["lesson"]["title"])
+            db.set_vocab_quiz_ok(m.from_user.id, q["word"], False)
 
     sess["q_idx"] += 1
     if sess["q_idx"] < len(sess["quiz"]):
-        await send_quiz_question(m.bot, uid)
+        await send_quiz_question(m.bot, m.from_user.id)
         return
 
     # квиз закончен — письменное задание
@@ -233,27 +213,6 @@ async def handle_quiz_answer(
         f"Напиши 2-3 простых предложения на английском о своём дне. "
         f"Постарайся использовать слова: <b>{html.escape(words_hint)}</b>"
     )
-
-
-@router.callback_query(F.data.startswith("quiz:"))
-async def on_quiz_button(callback: CallbackQuery) -> None:
-    """Accept only buttons belonging to the user's current in-memory session."""
-    if callback.message is None or callback.from_user is None:
-        await callback.answer("Не удалось прочитать ответ.", show_alert=True)
-        return
-    try:
-        _, session_id, question_index, answer_index = (callback.data or "").split(":")
-        session_id, question_index, answer_index = map(int, (session_id, question_index, answer_index))
-    except ValueError:
-        await callback.answer("Эта кнопка устарела.", show_alert=True)
-        return
-
-    sess = ACTIVE.get(callback.from_user.id)
-    if not sess or sess["id"] != session_id or sess["q_idx"] != question_index:
-        await callback.answer("Этот вопрос уже закрыт. Открой следующий 🙂", show_alert=True)
-        return
-    await callback.answer()
-    await handle_quiz_answer(callback.message, sess, answer_index, callback.from_user.id)
 
 
 async def handle_writing(m: Message, sess: dict) -> None:
@@ -345,42 +304,13 @@ async def cmd_stats(m: Message) -> None:
     if s["done"] == 0:
         await m.answer("Пока нет законченных занятий. Отправь /now 🙂")
         return
-    weak = db.weak_topics(m.from_user.id, 3)
-    weak_line = ("\nСлабые темы: <b>" + ", ".join(html.escape(x["topic"]) for x in weak) + "</b>"
-                 if weak else "")
     await m.answer(
         "📊 <b>Твоя статистика</b>\n\n"
         f"Занятий пройдено: <b>{s['done']}</b>\n"
         f"Всего баллов: <b>{s['points']}</b>\n"
         f"Средний результат квиза: {s['avg_quiz']:.1f} из 20\n"
         f"Письменных зачтено: {s['writing_ok']} из {s['done']}\n"
-        f"Слов в словаре: {s['words']} (уверенно выучено: {s['words_mastered']})"
-        f"{weak_line}"
-    )
-
-
-@router.message(Command("focus"))
-async def cmd_focus(m: Message) -> None:
-    weak = db.weak_topics(m.from_user.id, 3)
-    if not weak:
-        await m.answer("Пока недостаточно ответов для карты ошибок. Пройди занятие через /now 🙂")
-        return
-    lines = ["🧭 <b>Твоя карта ошибок</b>", ""]
-    for item in weak:
-        lines.append(f"• {html.escape(item['topic'])} — ошибок: {item['mistakes']}")
-    lines.append("\nВ следующем уроке бот будет напоминать эти темы. Главное — не зубрить, а замечать правило в примерах.")
-    await m.answer("\n".join(lines))
-
-
-@router.message(Command("privacy"))
-async def cmd_privacy(m: Message) -> None:
-    await m.answer(
-        "🔒 <b>Приватность</b>\n\n"
-        "Бот хранит Telegram ID, отображаемое имя, результаты занятий, слова и твои ответы, "
-        "чтобы вести прогресс. В версии на GitHub база сохраняется только в зашифрованном виде.\n\n"
-        "Тексты письменных заданий и сообщений в режиме /chat отправляются в настроенный ИИ-сервис "
-        "для проверки или ответа. Не отправляй туда пароли, адреса, документы и другую личную информацию.\n\n"
-        "Команда /forget ДА удаляет твои данные из базы бота."
+        f"Слов в словаре: {s['words']} (верных ответов: {s['words_ok']})"
     )
 
 
@@ -491,27 +421,6 @@ async def send_session_to_everyone(bot: Bot) -> None:
             log.warning("Can't send session to a user: %s", exc)
 
 
-async def send_weekly_reports(bot: Bot) -> None:
-    """Short weekly feedback, without exposing anyone's results to other users."""
-    for user_id in db.all_users():
-        summary = db.weekly_summary(user_id)
-        if not summary["done"]:
-            continue
-        weak = summary["weak_topics"]
-        focus = (html.escape(weak[0]["topic"]) if weak else "закрепление слов")
-        try:
-            await bot.send_message(
-                user_id,
-                "📬 <b>Твой итог недели</b>\n\n"
-                f"Занятий: <b>{summary['done']}</b> · Баллов: <b>{summary['points']}</b>\n"
-                f"Средний квиз: <b>{summary['avg_quiz']:.1f}/20</b> · Новых слов: <b>{summary['new_words']}</b>\n\n"
-                f"🎯 Фокус на следующую неделю: <b>{focus}</b>.\n"
-                "Открой /now, когда будет 5 минут — регулярность важнее идеального результата.",
-            )
-        except Exception as exc:
-            log.warning("Can't send weekly report: %s", exc)
-
-
 # ---------- запуск ----------
 
 async def main() -> None:
@@ -531,10 +440,6 @@ async def main() -> None:
 
     scheduler.add_job(
         schedule_day_tasks, CronTrigger(hour=0, minute=4), args=[bot], id="daily_plan",
-    )
-    scheduler.add_job(
-        send_weekly_reports, CronTrigger(day_of_week="sun", hour=14, minute=30), args=[bot],
-        id="weekly_report",
     )
     await schedule_day_tasks(bot)
     scheduler.start()

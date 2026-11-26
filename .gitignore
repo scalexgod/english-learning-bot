@@ -1,7 +1,5 @@
 # секреты — токен бота и ключи OpenRouter/шифрования (никогда не публиковать)
 .env
-.env.*
-!.env.example
 
 # виртуальное окружение и кэш Python
 .venv/
@@ -13,13 +11,6 @@ __pycache__/
 bot.db
 bot.db-wal
 bot.db-shm
-bot.db.tmp
-bot.db.enc.tmp
-
-# ключи и локальные логи никогда не должны попадать в историю Git
-*.pem
-*.key
-*.log
 
 # локальные артефакты сканера
 .mimosa/
